@@ -20,6 +20,16 @@ pub enum PreCacheStatus {
     None,
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum S3OnlyProbe {
+    // S3 object exists
+    Exists,
+    // S3 confirmed the object is absent (403/404/410)
+    Missing,
+    // Transient probe failure (transport/timeout/5xx); not cached
+    Error,
+}
+
 #[derive(Clone)]
 pub struct PrefetchCache {
     cache: Cache<String, PreCacheStatus>,
@@ -49,6 +59,31 @@ impl PrefetchCache {
         self.cache
             .get_with(key, direct_prefetch_cache_action(task, mission, config))
             .await
+    }
+
+    pub async fn s3_only_probe(
+        &self,
+        key: &str,
+        url: url::Url,
+        client: &reqwest::Client,
+    ) -> S3OnlyProbe {
+        let cache_key = format!("s3_only:{key}");
+
+        match self
+            .cache
+            .try_get_with(cache_key, async move {
+                match s3_only_head_req(client, url).await {
+                    S3OnlyProbe::Exists => Ok(PreCacheStatus::S3),
+                    S3OnlyProbe::Missing => Ok(PreCacheStatus::None),
+                    S3OnlyProbe::Error => Err(()),
+                }
+            })
+            .await
+        {
+            Ok(PreCacheStatus::S3) => S3OnlyProbe::Exists,
+            Ok(_) => S3OnlyProbe::Missing,
+            Err(_) => S3OnlyProbe::Error,
+        }
     }
 }
 
@@ -120,6 +155,34 @@ async fn head_req(client: &reqwest::Client, url: url::Url) -> bool {
     }
 }
 
+async fn s3_only_head_req(client: &reqwest::Client, url: url::Url) -> S3OnlyProbe {
+    match client
+        .head(url.clone())
+        .timeout(HEAD_PREFETCH_TIMEOUT)
+        .send()
+        .await
+    {
+        Ok(resp) => {
+            let status = resp.status();
+            if status.is_success() {
+                S3OnlyProbe::Exists
+            } else if status == reqwest::StatusCode::FORBIDDEN
+                || status == reqwest::StatusCode::NOT_FOUND
+                || status == reqwest::StatusCode::GONE
+            {
+                S3OnlyProbe::Missing
+            } else {
+                debug!(%status, %url, "S3-only HEAD probe returned unexpected status");
+                S3OnlyProbe::Error
+            }
+        }
+        Err(error) => {
+            debug!(?error, %url, "S3-only HEAD probe failed");
+            S3OnlyProbe::Error
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::sync::Arc;
@@ -135,7 +198,7 @@ mod tests {
     };
     use crate::storage::get_anonymous_s3_client;
 
-    use super::{PreCacheStatus, PrefetchCache};
+    use super::{PreCacheStatus, PrefetchCache, S3OnlyProbe};
 
     fn make_task(server: &MockServer) -> Task {
         Task {
@@ -313,5 +376,107 @@ mod tests {
 
         s3_head.assert_calls_async(1).await;
         upstream_head.assert_calls_async(1).await;
+    }
+
+    #[tokio::test]
+    async fn s3_only_probe_caches_hits_and_coalesces_403_misses() {
+        let server = MockServer::start_async().await;
+        let hit_head = server
+            .mock_async(|when, then| {
+                when.method(Method::HEAD)
+                    .path("/bucket/anaconda/cloud/conda-forge/linux-64/repodata.json");
+                then.status(200);
+            })
+            .await;
+        let miss_head = server
+            .mock_async(|when, then| {
+                when.method(Method::HEAD).path(
+                    "/bucket/anaconda/cloud/conda-forge/linux-64/repodata_shards.msgpack.zst",
+                );
+                then.status(403);
+            })
+            .await;
+        let cache = PrefetchCache::new(Duration::from_secs(60));
+        let client = Client::new();
+
+        let hit_url = url::Url::parse(&format!(
+            "{}/bucket/anaconda/cloud/conda-forge/linux-64/repodata.json",
+            server.base_url()
+        ))
+        .unwrap();
+        assert_eq!(
+            cache
+                .s3_only_probe(
+                    "anaconda/cloud/conda-forge/linux-64/repodata.json",
+                    hit_url.clone(),
+                    &client,
+                )
+                .await,
+            S3OnlyProbe::Exists
+        );
+        assert_eq!(
+            cache
+                .s3_only_probe(
+                    "anaconda/cloud/conda-forge/linux-64/repodata.json",
+                    hit_url,
+                    &client,
+                )
+                .await,
+            S3OnlyProbe::Exists
+        );
+        hit_head.assert_calls_async(1).await;
+
+        let miss_url = url::Url::parse(&format!(
+            "{}/bucket/anaconda/cloud/conda-forge/linux-64/repodata_shards.msgpack.zst",
+            server.base_url()
+        ))
+        .unwrap();
+        let results = join_all((0..8).map(|_| {
+            cache.s3_only_probe(
+                "anaconda/cloud/conda-forge/linux-64/repodata_shards.msgpack.zst",
+                miss_url.clone(),
+                &client,
+            )
+        }))
+        .await;
+        assert!(results.iter().all(|r| *r == S3OnlyProbe::Missing));
+        miss_head.assert_calls_async(1).await;
+    }
+
+    #[tokio::test]
+    async fn s3_only_probe_does_not_cache_transient_errors() {
+        let server = MockServer::start_async().await;
+        let error_head = server
+            .mock_async(|when, then| {
+                when.method(Method::HEAD)
+                    .path("/bucket/anaconda/pkgs/main/linux-64/repodata.json");
+                then.status(503);
+            })
+            .await;
+        let cache = PrefetchCache::new(Duration::from_secs(60));
+        let client = Client::new();
+        let url = url::Url::parse(&format!(
+            "{}/bucket/anaconda/pkgs/main/linux-64/repodata.json",
+            server.base_url()
+        ))
+        .unwrap();
+
+        assert_eq!(
+            cache
+                .s3_only_probe(
+                    "anaconda/pkgs/main/linux-64/repodata.json",
+                    url.clone(),
+                    &client,
+                )
+                .await,
+            S3OnlyProbe::Error
+        );
+        assert_eq!(
+            cache
+                .s3_only_probe("anaconda/pkgs/main/linux-64/repodata.json", url, &client)
+                .await,
+            S3OnlyProbe::Error
+        );
+        error_head.assert_calls_async(2).await;
     }
 }

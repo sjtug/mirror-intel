@@ -1,8 +1,14 @@
+use std::io::SeekFrom;
+use std::path::{Path, PathBuf};
 use std::sync::LazyLock;
 
-use actix_web::http::{Method, StatusCode, Uri};
+use actix_web::body::SizedStream;
+use actix_web::http::{Method, StatusCode, Uri, header};
 use actix_web::{HttpRequest, HttpResponse, Route, Scope, guard, web};
+use bytes::Bytes;
+use percent_encoding::percent_decode_str;
 use regex::Regex;
+use tokio::io::{AsyncReadExt, AsyncSeekExt};
 
 use crate::error::Result;
 use crate::intel_path::IntelPath;
@@ -10,7 +16,7 @@ use crate::pypi_index;
 use crate::{
     Error,
     common::{Config, Endpoints, IntelMission, IntelResponse, Redirect, Task},
-    s3_cache::PreCacheStatus,
+    s3_cache::{PreCacheStatus, S3OnlyProbe},
     utils,
 };
 
@@ -454,11 +460,9 @@ pub fn configure_repo_routes(config: &mut web::ServiceConfig) {
         )
         .route(
             "/homebrew-bottles/{path:.+}",
-            simple_intel(
-                |c| &c.homebrew_bottles,
-                "homebrew-bottles",
-                classify_cache_all,
-            ),
+            web::route()
+                .guard(guard::Any(guard::Get()).or(guard::Head()))
+                .to(homebrew_bottles),
         )
         .route(
             "/linuxbrew-bottles/{path:.+}",
@@ -527,15 +531,31 @@ pub fn configure_repo_routes(config: &mut web::ServiceConfig) {
             simple_intel(|c| &c.opam_cache, "opam-cache", classify_cache_all),
         )
         .route(
-            "/gradle/distribution/{path:.+}",
+            "/gradle/distributions/{path:.+}",
             simple_intel(
                 |c| &c.gradle_distribution,
                 "gradle/distributions",
                 classify_with(gradle_allow),
             ),
         )
-        .route("/dart-pub/{path:.+}", web::get().to(dart_pub))
-        .route("/pypi/web/simple/{path:.+}", web::get().to(pypi))
+        .route(
+            "/dart-pub/",
+            web::route()
+                .guard(guard::Any(guard::Get()).or(guard::Head()))
+                .to(dart_pub_root),
+        )
+        .route(
+            "/dart-pub/{path:.+}",
+            web::route()
+                .guard(guard::Any(guard::Get()).or(guard::Head()))
+                .to(dart_pub),
+        )
+        .route(
+            "/pypi/web/simple/{path:.+}",
+            web::route()
+                .guard(guard::Any(guard::Get()).or(guard::Head()))
+                .to(pypi),
+        )
         .route("/guix/{path:.+}", nix_intel(|c| &c.guix, "guix"))
         .route(
             "/guix-bordeaux/{path:.+}",
@@ -547,13 +567,209 @@ pub fn configure_repo_routes(config: &mut web::ServiceConfig) {
         );
 }
 
+const LOCAL_FILE_STREAM_CHUNK_SIZE: usize = 64 * 1024;
+
+fn is_valid_dart_package_name(pkg: &str) -> bool {
+    !pkg.is_empty() && pkg.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+}
+
+fn is_safe_path_segment(seg: &str) -> bool {
+    !seg.is_empty()
+        && !seg.starts_with('.')
+        && !seg.contains('/')
+        && !seg.contains('\\')
+        && !seg.contains('\0')
+        && !seg.contains("..")
+}
+
+/// Map `api/archives/{pkg}-{version}.tar.gz` (with percent-decoding for e.g. `%2B` -> `+`)
+/// to `{local_root}/packages/{pkg}/versions/{version}.tar.gz`.
+fn resolve_dart_pub_archive_path(local_root: &Path, task_path: &str) -> Option<PathBuf> {
+    let raw_filename = task_path.strip_prefix("api/archives/")?;
+    if raw_filename.is_empty() || raw_filename.contains('/') {
+        return None;
+    }
+    let decoded = percent_decode_str(raw_filename).decode_utf8().ok()?;
+    let stem = decoded.strip_suffix(".tar.gz")?;
+    let (pkg, version) = stem.split_once('-')?;
+    if !is_valid_dart_package_name(pkg) || !is_safe_path_segment(version) {
+        return None;
+    }
+    Some(
+        local_root
+            .join("packages")
+            .join(pkg)
+            .join("versions")
+            .join(format!("{version}.tar.gz")),
+    )
+}
+
+/// Map `packages/{...}` (with per-segment percent-decoding and traversal checks)
+/// to `{local_root}/packages/{...}`.
+fn resolve_dart_pub_packages_path(local_root: &Path, task_path: &str) -> Option<PathBuf> {
+    let rest = task_path.strip_prefix("packages/")?;
+    if rest.is_empty() {
+        return None;
+    }
+    let mut path = local_root.join("packages");
+    let mut segment_count = 0usize;
+    for raw_seg in rest.split('/') {
+        if raw_seg.is_empty() {
+            return None;
+        }
+        let decoded = percent_decode_str(raw_seg).decode_utf8().ok()?;
+        if !is_safe_path_segment(&decoded) {
+            return None;
+        }
+        path.push(decoded.as_ref());
+        segment_count += 1;
+    }
+    if segment_count == 0 { None } else { Some(path) }
+}
+
+/// Parse a single HTTP `Range: bytes=...` header into an inclusive `(start, end)` range.
+///
+/// Returns `None` when the header is absent/unsupported/multi-range (caller serves full `200 OK`),
+/// `Some(Err(()))` when the range is unsatisfiable (`416`), or `Some(Ok((start, end)))` (`206`).
+fn parse_single_byte_range(
+    header_value: &str,
+    total_len: u64,
+) -> Option<std::result::Result<(u64, u64), ()>> {
+    let spec = header_value.trim().strip_prefix("bytes=")?;
+    if spec.contains(',') {
+        return None;
+    }
+    let (start_str, end_str) = spec.split_once('-')?;
+    let start_str = start_str.trim();
+    let end_str = end_str.trim();
+
+    if total_len == 0 {
+        return Some(Err(()));
+    }
+
+    if start_str.is_empty() {
+        let suffix: u64 = end_str.parse().ok()?;
+        if suffix == 0 {
+            return Some(Err(()));
+        }
+        let start = total_len.saturating_sub(suffix);
+        return Some(Ok((start, total_len - 1)));
+    }
+
+    let start: u64 = start_str.parse().ok()?;
+    if start >= total_len {
+        return Some(Err(()));
+    }
+    let end = if end_str.is_empty() {
+        total_len - 1
+    } else {
+        let parsed: u64 = end_str.parse().ok()?;
+        if parsed < start {
+            return Some(Err(()));
+        }
+        parsed.min(total_len - 1)
+    };
+    Some(Ok((start, end)))
+}
+
+async fn serve_local_file(path: &Path, req: &HttpRequest) -> Option<HttpResponse> {
+    let mut file = tokio::fs::File::open(path).await.ok()?;
+    let metadata = file.metadata().await.ok()?;
+    if !metadata.is_file() {
+        return None;
+    }
+
+    let total_len = metadata.len();
+    let last_modified = metadata.modified().ok().map(header::HttpDate::from);
+    let content_type = if path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .is_some_and(|n| n.ends_with(".tar.gz") || n.ends_with(".tgz"))
+    {
+        "application/gzip"
+    } else {
+        "application/octet-stream"
+    };
+
+    let range = req
+        .headers()
+        .get(header::RANGE)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|s| parse_single_byte_range(s, total_len));
+
+    let (status, start, len, content_range) = match range {
+        Some(Err(())) => {
+            return Some(
+                HttpResponse::RangeNotSatisfiable()
+                    .insert_header((header::CONTENT_RANGE, format!("bytes */{total_len}")))
+                    .finish(),
+            );
+        }
+        Some(Ok((start, end))) => (
+            StatusCode::PARTIAL_CONTENT,
+            start,
+            end - start + 1,
+            Some(format!("bytes {start}-{end}/{total_len}")),
+        ),
+        None => (StatusCode::OK, 0, total_len, None),
+    };
+
+    let mut builder = HttpResponse::build(status);
+    builder
+        .content_type(content_type)
+        .insert_header((header::ACCEPT_RANGES, "bytes"));
+    if let Some(lm) = last_modified {
+        builder.insert_header((header::LAST_MODIFIED, lm));
+    }
+    if let Some(cr) = content_range {
+        builder.insert_header((header::CONTENT_RANGE, cr));
+    }
+
+    if req.method() == Method::HEAD {
+        return Some(builder.body(SizedStream::new(
+            len,
+            futures::stream::empty::<std::io::Result<Bytes>>(),
+        )));
+    }
+
+    if start > 0 && file.seek(SeekFrom::Start(start)).await.is_err() {
+        return None;
+    }
+
+    let stream = futures::stream::unfold((file, len), |(mut file, remaining)| async move {
+        if remaining == 0 {
+            return None;
+        }
+        let to_read = remaining.min(LOCAL_FILE_STREAM_CHUNK_SIZE as u64) as usize;
+        let mut buf = vec![0u8; to_read];
+        match file.read(&mut buf).await {
+            Ok(0) => None,
+            Ok(n) => {
+                buf.truncate(n);
+                Some((
+                    Ok::<Bytes, std::io::Error>(Bytes::from(buf)),
+                    (file, remaining - n as u64),
+                ))
+            }
+            Err(err) => Some((Err(err), (file, 0))),
+        }
+    });
+
+    Some(builder.body(SizedStream::new(len, stream)))
+}
+
+pub async fn dart_pub_root(config: web::Data<Config>) -> IntelResponse {
+    Redirect::Temporary(config.endpoints.dart_pub.clone()).into()
+}
+
 pub async fn dart_pub(
+    req: HttpRequest,
     path: IntelPath,
     uri: Uri,
     intel_mission: web::Data<IntelMission>,
     config: web::Data<Config>,
 ) -> Result<IntelResponse> {
-    let origin = config.endpoints.dart_pub.clone();
+    let origin = config.endpoints.dart_pub.trim_end_matches('/').to_string();
     let path = path.to_string();
     let task = Task {
         storage: "dart-pub",
@@ -562,17 +778,74 @@ pub async fn dart_pub(
         path,
     };
 
+    let upstream_with_query = || match uri.query() {
+        Some(query) => format!("{}?{}", task.upstream_url(), query),
+        None => task.upstream_url().to_string(),
+    };
+
+    if let Some(local_root) = &config.endpoints.dart_pub_local_path {
+        if task.path.starts_with("api/archives/") {
+            if uri.query().is_none()
+                && let Some(local_path) = resolve_dart_pub_archive_path(local_root, &task.path)
+                && let Some(resp) = serve_local_file(&local_path, &req).await
+            {
+                return Ok(resp.into());
+            }
+            return Ok(Redirect::Temporary(upstream_with_query()).into());
+        }
+
+        if task.path.starts_with("packages/") {
+            if uri.query().is_none()
+                && let Some(local_path) = resolve_dart_pub_packages_path(local_root, &task.path)
+                && let Some(resp) = serve_local_file(&local_path, &req).await
+            {
+                return Ok(resp.into());
+            }
+            return Ok(Redirect::Temporary(upstream_with_query()).into());
+        }
+
+        if uri.query().is_some() {
+            return Ok(Redirect::Temporary(upstream_with_query()).into());
+        }
+
+        if task.path.starts_with("api/") {
+            let accept = req
+                .headers()
+                .get(header::ACCEPT)
+                .and_then(|v| v.to_str().ok());
+            let mirror_base = format!("{}/dart-pub", config.base_url.trim_end_matches('/'));
+            return task
+                .resolve_upstream()
+                .rewrite_upstream_with_accept(
+                    &intel_mission,
+                    4096,
+                    accept,
+                    |content| content.replace(&origin, &mirror_base),
+                    &config,
+                )
+                .await;
+        }
+
+        return Ok(Redirect::Temporary(upstream_with_query()).into());
+    }
+
     if let Some(query) = uri.query() {
         return Ok(Redirect::Temporary(format!("{}?{}", task.upstream_url(), query)).into());
     }
 
     if task.path.starts_with("api/") {
+        let accept = req
+            .headers()
+            .get(header::ACCEPT)
+            .and_then(|v| v.to_str().ok());
+        let mirror_base = format!("{}/dart-pub", config.base_url.trim_end_matches('/'));
         Ok(task
             .resolve_upstream()
-            .rewrite_upstream(
+            .rewrite_upstream_with_accept(
                 &intel_mission,
                 4096,
-                |content| content.replace(&origin, &format!("{}/dart-pub", config.base_url)),
+                accept,
+                |content| content.replace(&origin, &mirror_base),
                 &config,
             )
             .await?)
@@ -587,35 +860,81 @@ pub async fn dart_pub(
     }
 }
 
+/// Rewrite package links in a PyPI Simple API (PEP 503 HTML or PEP 691 JSON) payload
+/// so both official absolute (`https://files.pythonhosted.org/packages/...`) and
+/// legacy relative (`../../packages/...`) URLs point at `{base_url}/pypi-packages`.
+fn rewrite_pypi_simple_links(content: String, config: &Config) -> String {
+    let target = format!("{}/pypi-packages", config.base_url.trim_end_matches('/'));
+    let upstream_packages = config.endpoints.pypi_packages.trim_end_matches('/');
+    let content = if !upstream_packages.is_empty() {
+        content.replace(upstream_packages, &target)
+    } else {
+        content
+    };
+    content.replace("../../packages", &target)
+}
+
 pub async fn pypi(
+    req: HttpRequest,
     path: IntelPath,
     uri: Uri,
     intel_mission: web::Data<IntelMission>,
     config: web::Data<Config>,
 ) -> Result<IntelResponse> {
-    let origin = config.endpoints.pypi_simple.clone();
-    let path = path.to_string();
+    let origin = config
+        .endpoints
+        .pypi_simple
+        .trim_end_matches('/')
+        .to_string();
+    let raw_path = path.to_string();
+    // PyPI Simple API project pages live at `<simple>/<project>/`; append a trailing
+    // slash to avoid an extra 301 redirect hop on every upstream request.
+    let upstream_path = if raw_path.is_empty() || raw_path.ends_with('/') {
+        raw_path
+    } else {
+        format!("{raw_path}/")
+    };
     let task = Task {
         storage: "pypi",
         retry_limit: config.max_retries,
-        origin: origin.clone(),
-        path,
+        origin,
+        path: upstream_path,
     };
 
     if let Some(query) = uri.query() {
         return Ok(Redirect::Temporary(format!("{}?{}", task.upstream_url(), query)).into());
     }
 
+    let accept = req
+        .headers()
+        .get(header::ACCEPT)
+        .and_then(|v| v.to_str().ok());
+
+    if req.method() == Method::HEAD {
+        let mut head_req = intel_mission.client.head(task.upstream_url());
+        if let Some(accept) = accept {
+            head_req = head_req.header(header::ACCEPT.as_str(), accept);
+        }
+        let upstream_resp = head_req.send().await?;
+        let status = StatusCode::from_u16(upstream_resp.status().as_u16())
+            .unwrap_or(StatusCode::BAD_GATEWAY);
+        let mut resp = HttpResponse::build(status);
+        if let Some(ct) = upstream_resp
+            .headers()
+            .get("content-type")
+            .and_then(|v| v.to_str().ok())
+        {
+            resp.content_type(ct);
+        }
+        return Ok(resp.finish().into());
+    }
+
     task.resolve_upstream()
-        .rewrite_upstream(
+        .rewrite_upstream_with_accept(
             &intel_mission,
-            4096,
-            |content| {
-                content.replace(
-                    "../../packages",
-                    &format!("{}/pypi-packages", config.base_url),
-                )
-            },
+            16384,
+            accept,
+            |content| rewrite_pypi_simple_links(content, &config),
             &config,
         )
         .await
@@ -677,18 +996,64 @@ pub fn nix_intel(
     web::get().to(handler)
 }
 
-pub async fn index(path: IntelPath, config: web::Data<Config>) -> IntelResponse {
+async fn serve_s3_only_key(
+    s3_key: &str,
+    intel_mission: &IntelMission,
+    config: &Config,
+) -> IntelResponse {
+    let target = format!(
+        "{}/{}/{}",
+        config.s3.website_endpoint.trim_end_matches('/'),
+        config.s3.bucket,
+        s3_key
+    );
+    let Ok(url) = url::Url::parse(&target) else {
+        return HttpResponse::NotFound().finish().into();
+    };
+    match intel_mission
+        .prefetch_cache
+        .s3_only_probe(s3_key, url.clone(), &intel_mission.prefetch_client)
+        .await
+    {
+        S3OnlyProbe::Exists => Redirect::Temporary(url.to_string()).into(),
+        S3OnlyProbe::Missing => HttpResponse::NotFound().finish().into(),
+        S3OnlyProbe::Error => HttpResponse::BadGateway().finish().into(),
+    }
+}
+
+pub async fn homebrew_bottles(
+    path: IntelPath,
+    intel_mission: web::Data<IntelMission>,
+    config: web::Data<Config>,
+) -> IntelResponse {
+    let rel = &*path;
+    if rel.is_empty() || rel == "bottles" {
+        return HttpResponse::NotFound().finish().into();
+    }
+    // Bottles live in S3 under `homebrew-bottles/bottles/<filename>`.
+    // Serve both standard flat `/homebrew-bottles/<filename>` and legacy
+    // `/homebrew-bottles/bottles/<filename>` directly from S3 (returning 404
+    // when absent so `brew` falls back cleanly to ghcr.io).
+    let s3_key = if rel.starts_with("bottles/") || rel.contains('/') {
+        format!("homebrew-bottles/{rel}")
+    } else {
+        format!("homebrew-bottles/bottles/{rel}")
+    };
+    serve_s3_only_key(&s3_key, &intel_mission, &config).await
+}
+
+pub async fn index(
+    path: IntelPath,
+    intel_mission: web::Data<IntelMission>,
+    config: web::Data<Config>,
+) -> IntelResponse {
     if config
         .endpoints
         .s3_only
         .iter()
         .any(|x| path.starts_with(x) && &*path != x)
     {
-        return Redirect::Permanent(format!(
-            "{}/{}/{}",
-            config.s3.website_endpoint, config.s3.bucket, path
-        ))
-        .into();
+        return serve_s3_only_key(&path, &intel_mission, &config).await;
     }
     utils::no_route_for(&path).into()
 }
@@ -893,7 +1258,12 @@ mod tests {
                     classify_with(sjtug_internal_allow),
                 ),
             )
-            .route("/{path:.+}", web::get().to(index))
+            .route(
+                "/{path:.*}",
+                web::route()
+                    .guard(guard::Any(guard::Get()).or(guard::Head()))
+                    .to(index),
+            )
             .default_service(web::route().to(not_found))
             .wrap_fn(queue_length);
 
@@ -1463,6 +1833,34 @@ mod tests {
     }
 
     #[test]
+    fn test_rewrite_pypi_simple_links_official_and_relative() {
+        let mut config = Config {
+            base_url: "https://mirror.sjtu.edu.cn".to_string(),
+            ..Default::default()
+        };
+        config.endpoints.pypi_packages = "https://files.pythonhosted.org/packages".to_string();
+
+        let official_html = r#"<a href="https://files.pythonhosted.org/packages/1e/db/requests-2.32.5.whl#sha256=abc">requests-2.32.5.whl</a>"#;
+        assert_eq!(
+            rewrite_pypi_simple_links(official_html.to_string(), &config),
+            r#"<a href="https://mirror.sjtu.edu.cn/pypi-packages/1e/db/requests-2.32.5.whl#sha256=abc">requests-2.32.5.whl</a>"#
+        );
+
+        let official_json = r#"{"files":[{"filename":"requests-2.32.5.whl","url":"https://files.pythonhosted.org/packages/1e/db/requests-2.32.5.whl"}]}"#;
+        assert_eq!(
+            rewrite_pypi_simple_links(official_json.to_string(), &config),
+            r#"{"files":[{"filename":"requests-2.32.5.whl","url":"https://mirror.sjtu.edu.cn/pypi-packages/1e/db/requests-2.32.5.whl"}]}"#
+        );
+
+        let relative_html =
+            r#"<a href="../../packages/62/35/requests-0.10.0.tar.gz">requests-0.10.0.tar.gz</a>"#;
+        assert_eq!(
+            rewrite_pypi_simple_links(relative_html.to_string(), &config),
+            r#"<a href="https://mirror.sjtu.edu.cn/pypi-packages/62/35/requests-0.10.0.tar.gz">requests-0.10.0.tar.gz</a>"#
+        );
+    }
+
+    #[test]
     fn test_github_release() {
         let mut config = Config::default();
         config.github_release.allow.push("sjtug/lug/".to_string());
@@ -1478,5 +1876,566 @@ mod tests {
             &config,
             "sjtug/lug2/releases/download/v0.0.0/test.txt",
         ));
+    }
+
+    #[serial(cwd_env)]
+    #[tokio::test]
+    async fn s3_only_get_and_head_redirect_when_object_exists() {
+        let (service, config, _rx, server) = make_service().await;
+        let s3_head = server
+            .mock_async(|when, then| {
+                when.method(httpmock::Method::HEAD)
+                    .path("/bucket/voidlinux/current/x86_64-repodata");
+                then.status(200);
+            })
+            .await;
+
+        let expected = format!(
+            "{}/{}/voidlinux/current/x86_64-repodata",
+            config.s3.website_endpoint, config.s3.bucket
+        );
+
+        let head_req = TestRequest::default()
+            .method(Method::HEAD)
+            .uri("/voidlinux/current/x86_64-repodata")
+            .to_request();
+        let head_resp = call_service(&service, head_req).await;
+        assert_eq!(head_resp.status(), StatusCode::FOUND);
+        assert_eq!(
+            head_resp
+                .headers()
+                .get("Location")
+                .unwrap()
+                .to_str()
+                .unwrap(),
+            expected
+        );
+
+        let get_req = TestRequest::get()
+            .uri("/voidlinux/current/x86_64-repodata")
+            .to_request();
+        let get_resp = call_service(&service, get_req).await;
+        assert_eq!(get_resp.status(), StatusCode::FOUND);
+        assert_eq!(
+            get_resp
+                .headers()
+                .get("Location")
+                .unwrap()
+                .to_str()
+                .unwrap(),
+            expected
+        );
+
+        // Second request should reuse the positive probe cache.
+        s3_head.assert_calls_async(1).await;
+    }
+
+    #[rstest]
+    #[case(403)]
+    #[case(404)]
+    #[serial(cwd_env)]
+    #[tokio::test]
+    async fn s3_only_get_and_head_return_404_when_s3_object_missing(#[case] s3_status: u16) {
+        let (service, _config, _rx, server) = make_service().await;
+        let s3_head = server
+            .mock_async(|when, then| {
+                when.method(httpmock::Method::HEAD)
+                    .path("/bucket/voidlinux/current/missing.zst");
+                then.status(s3_status);
+            })
+            .await;
+
+        let head_req = TestRequest::default()
+            .method(Method::HEAD)
+            .uri("/voidlinux/current/missing.zst")
+            .to_request();
+        let head_resp = call_service(&service, head_req).await;
+        assert_eq!(head_resp.status(), StatusCode::NOT_FOUND);
+        assert!(!head_resp.headers().contains_key("Location"));
+
+        let get_req = TestRequest::get()
+            .uri("/voidlinux/current/missing.zst")
+            .to_request();
+        let get_resp = call_service(&service, get_req).await;
+        assert_eq!(get_resp.status(), StatusCode::NOT_FOUND);
+        assert!(!get_resp.headers().contains_key("Location"));
+
+        s3_head.assert_calls_async(1).await;
+    }
+
+    #[serial(cwd_env)]
+    #[tokio::test]
+    async fn s3_only_returns_502_on_transient_s3_error() {
+        let (service, _config, _rx, server) = make_service().await;
+        let s3_head = server
+            .mock_async(|when, then| {
+                when.method(httpmock::Method::HEAD)
+                    .path("/bucket/voidlinux/current/transient.zst");
+                then.status(503);
+            })
+            .await;
+
+        let req = TestRequest::get()
+            .uri("/voidlinux/current/transient.zst")
+            .to_request();
+        let resp = call_service(&service, req).await;
+        assert_eq!(resp.status(), StatusCode::BAD_GATEWAY);
+        s3_head.assert_calls_async(1).await;
+    }
+
+    async fn make_configured_service(
+        dart_pub_local_path: Option<PathBuf>,
+    ) -> (
+        impl actix_web::dev::Service<
+            actix_http::Request,
+            Response = actix_web::dev::ServiceResponse,
+            Error = actix_web::Error,
+        >,
+        Arc<Config>,
+        Receiver<Task>,
+        MockServer,
+    ) {
+        let server = MockServer::start_async().await;
+        let figment = Figment::new()
+            .join(("address", "127.0.0.1"))
+            .join(("port", 8000))
+            .join(("concurrent_download", 4))
+            .join(("max_pending_task", 128))
+            .join(("s3.name", "Placeholder S3"))
+            .join(("s3.endpoint", server.base_url()))
+            .join(("s3.website_endpoint", server.base_url()))
+            .join(("s3.bucket", "bucket"))
+            .join(("direct_stream_size_kb", 0))
+            .merge(Toml::file(crate::common::rocket_toml_path()).nested());
+        let mut config: Config = figment.extract().expect("config");
+        config.base_url = "https://mirror.sjtu.edu.cn".to_string();
+        config.endpoints.dart_pub = format!("{}/pub-upstream", server.base_url());
+        config.endpoints.dart_pub_local_path = dart_pub_local_path;
+        let config = Arc::new(config);
+
+        let (tx, rx) = channel(128);
+        let client = ClientBuilder::new()
+            .user_agent(&config.user_agent)
+            .build()
+            .unwrap();
+        let mission = IntelMission {
+            tx: Some(tx),
+            client,
+            prefetch_client: ClientBuilder::new()
+                .user_agent(&config.user_agent)
+                .build()
+                .unwrap(),
+            metrics: Arc::new(Metrics::default()),
+            s3_health: S3Health::healthy(),
+            s3_client: Arc::new(get_anonymous_s3_client(&config.s3)),
+            prefetch_cache: Arc::new(PrefetchCache::new(Duration::from_secs(60))),
+        };
+
+        let app = App::new()
+            .app_data(web::Data::new(mission))
+            .app_data(web::Data::from(config.clone()))
+            .configure(configure_repo_routes)
+            .default_service(web::route().to(not_found));
+
+        let service = init_service(app).await;
+        (service, config, rx, server)
+    }
+
+    #[serial(cwd_env)]
+    #[tokio::test]
+    async fn dart_pub_local_serves_archives_and_packages_hits() {
+        let dir = tempfile::tempdir().unwrap();
+        let http_ver_dir = dir.path().join("packages/http/versions");
+        let intl_ver_dir = dir.path().join("packages/intl/versions");
+        let lint_ver_dir = dir.path().join("packages/flutter_lints/versions");
+        std::fs::create_dir_all(&http_ver_dir).unwrap();
+        std::fs::create_dir_all(&intl_ver_dir).unwrap();
+        std::fs::create_dir_all(&lint_ver_dir).unwrap();
+        std::fs::write(http_ver_dir.join("1.2.1.tar.gz"), b"http-tarball-bytes").unwrap();
+        std::fs::write(intl_ver_dir.join("0.19.0+1.tar.gz"), b"intl-plus-bytes").unwrap();
+        std::fs::write(lint_ver_dir.join("3.0.1-dev.1.tar.gz"), b"lints-prerelease").unwrap();
+
+        let (service, _config, mut rx, _server) =
+            make_configured_service(Some(dir.path().to_path_buf())).await;
+
+        for (uri, expected_body) in [
+            (
+                "/dart-pub/api/archives/http-1.2.1.tar.gz",
+                b"http-tarball-bytes".as_slice(),
+            ),
+            (
+                "/dart-pub/api/archives/intl-0.19.0%2B1.tar.gz",
+                b"intl-plus-bytes".as_slice(),
+            ),
+            (
+                "/dart-pub/api/archives/intl-0.19.0+1.tar.gz",
+                b"intl-plus-bytes".as_slice(),
+            ),
+            (
+                "/dart-pub/api/archives/flutter_lints-3.0.1-dev.1.tar.gz",
+                b"lints-prerelease".as_slice(),
+            ),
+            (
+                "/dart-pub/packages/http/versions/1.2.1.tar.gz",
+                b"http-tarball-bytes".as_slice(),
+            ),
+            (
+                "/dart-pub/packages/intl/versions/0.19.0%2B1.tar.gz",
+                b"intl-plus-bytes".as_slice(),
+            ),
+        ] {
+            let get_resp = call_service(&service, TestRequest::get().uri(uri).to_request()).await;
+            assert_eq!(get_resp.status(), StatusCode::OK, "GET {uri}");
+            assert_eq!(
+                get_resp.headers().get(header::CONTENT_TYPE).unwrap(),
+                "application/gzip"
+            );
+            assert_eq!(
+                get_resp.headers().get(header::ACCEPT_RANGES).unwrap(),
+                "bytes"
+            );
+            assert!(get_resp.headers().contains_key(header::LAST_MODIFIED));
+            let bytes = body::to_bytes(get_resp.into_body()).await.unwrap();
+            assert_eq!(bytes.as_ref(), expected_body, "GET body {uri}");
+
+            let head_resp = call_service(
+                &service,
+                TestRequest::default()
+                    .method(Method::HEAD)
+                    .uri(uri)
+                    .to_request(),
+            )
+            .await;
+            assert_eq!(head_resp.status(), StatusCode::OK, "HEAD {uri}");
+            assert_eq!(
+                actix_web::body::MessageBody::size(head_resp.response().body()),
+                actix_web::body::BodySize::Sized(expected_body.len() as u64),
+                "HEAD body size {uri}"
+            );
+            let head_bytes = body::to_bytes(head_resp.into_body()).await.unwrap();
+            assert!(head_bytes.is_empty());
+        }
+
+        // Byte range requests: 206 Partial Content and 416 Range Not Satisfiable.
+        let range_resp = call_service(
+            &service,
+            TestRequest::get()
+                .uri("/dart-pub/api/archives/http-1.2.1.tar.gz")
+                .insert_header((header::RANGE, "bytes=5-11"))
+                .to_request(),
+        )
+        .await;
+        assert_eq!(range_resp.status(), StatusCode::PARTIAL_CONTENT);
+        assert_eq!(
+            range_resp.headers().get(header::CONTENT_RANGE).unwrap(),
+            "bytes 5-11/18"
+        );
+        let range_bytes = body::to_bytes(range_resp.into_body()).await.unwrap();
+        assert_eq!(range_bytes.as_ref(), b"tarball");
+
+        let suffix_resp = call_service(
+            &service,
+            TestRequest::get()
+                .uri("/dart-pub/api/archives/http-1.2.1.tar.gz")
+                .insert_header((header::RANGE, "bytes=-5"))
+                .to_request(),
+        )
+        .await;
+        assert_eq!(suffix_resp.status(), StatusCode::PARTIAL_CONTENT);
+        let suffix_bytes = body::to_bytes(suffix_resp.into_body()).await.unwrap();
+        assert_eq!(suffix_bytes.as_ref(), b"bytes");
+
+        let bad_range_resp = call_service(
+            &service,
+            TestRequest::get()
+                .uri("/dart-pub/api/archives/http-1.2.1.tar.gz")
+                .insert_header((header::RANGE, "bytes=999-1000"))
+                .to_request(),
+        )
+        .await;
+        assert_eq!(bad_range_resp.status(), StatusCode::RANGE_NOT_SATISFIABLE);
+        assert_eq!(
+            bad_range_resp.headers().get(header::CONTENT_RANGE).unwrap(),
+            "bytes */18"
+        );
+
+        assert!(rx.try_recv().is_err(), "no S3 download tasks enqueued");
+    }
+
+    #[serial(cwd_env)]
+    #[tokio::test]
+    async fn dart_pub_local_redirects_misses_and_rewrites_live_api() {
+        let dir = tempfile::tempdir().unwrap();
+        let (service, config, mut rx, server) =
+            make_configured_service(Some(dir.path().to_path_buf())).await;
+
+        let api_ok = server
+            .mock_async(|when, then| {
+                when.method(httpmock::Method::GET)
+                    .path("/pub-upstream/api/packages/http")
+                    .header("accept", "application/vnd.pub.v2+json");
+                then.status(200)
+                    .header("content-type", "application/vnd.pub.v2+json")
+                    .body(format!(
+                        r#"{{"name":"http","archive_url":"{}/api/archives/http-1.2.1.tar.gz"}}"#,
+                        config.endpoints.dart_pub
+                    ));
+            })
+            .await;
+
+        let api_missing = server
+            .mock_async(|when, then| {
+                when.method(httpmock::Method::GET)
+                    .path("/pub-upstream/api/packages/does_not_exist");
+                then.status(404);
+            })
+            .await;
+
+        // Live API metadata is rewritten to mirror base_url and forwards Accept.
+        let api_resp = call_service(
+            &service,
+            TestRequest::get()
+                .uri("/dart-pub/api/packages/http")
+                .insert_header((header::ACCEPT, "application/vnd.pub.v2+json"))
+                .to_request(),
+        )
+        .await;
+        assert_eq!(api_resp.status(), StatusCode::OK);
+        let api_body = body::to_bytes(api_resp.into_body()).await.unwrap();
+        let api_text = std::str::from_utf8(&api_body).unwrap();
+        assert!(
+            api_text.contains("https://mirror.sjtu.edu.cn/dart-pub/api/archives/http-1.2.1.tar.gz"),
+            "unexpected rewritten body: {api_text}"
+        );
+        api_ok.assert_calls_async(1).await;
+
+        // Upstream 404 propagates as 404.
+        let missing_pkg_resp = call_service(
+            &service,
+            TestRequest::get()
+                .uri("/dart-pub/api/packages/does_not_exist")
+                .to_request(),
+        )
+        .await;
+        assert_eq!(missing_pkg_resp.status(), StatusCode::NOT_FOUND);
+        api_missing.assert_calls_async(1).await;
+
+        // Missing local archives and legacy package paths redirect 302 to upstream without touching S3.
+        for (uri, expected_suffix) in [
+            (
+                "/dart-pub/api/archives/http-9.9.9.tar.gz",
+                "/api/archives/http-9.9.9.tar.gz",
+            ),
+            (
+                "/dart-pub/packages/http/versions/9.9.9.tar.gz",
+                "/packages/http/versions/9.9.9.tar.gz",
+            ),
+            ("/dart-pub/api/search?q=http", "/api/search?q=http"),
+            ("/dart-pub/", ""),
+        ] {
+            let resp = call_service(&service, TestRequest::get().uri(uri).to_request()).await;
+            assert_eq!(resp.status(), StatusCode::FOUND, "GET {uri}");
+            assert_eq!(
+                resp.headers()
+                    .get(header::LOCATION)
+                    .unwrap()
+                    .to_str()
+                    .unwrap(),
+                format!("{}{}", config.endpoints.dart_pub, expected_suffix)
+            );
+        }
+
+        // Encoded traversal attempts must never read outside local_root.
+        std::fs::write(dir.path().join("secret.tar.gz"), b"secret").unwrap();
+        let dot_traversal_resp = call_service(
+            &service,
+            TestRequest::get()
+                .uri("/dart-pub/packages/..%2Fsecret.tar.gz")
+                .to_request(),
+        )
+        .await;
+        assert_eq!(dot_traversal_resp.status(), StatusCode::NOT_FOUND);
+
+        let mid_traversal_resp = call_service(
+            &service,
+            TestRequest::get()
+                .uri("/dart-pub/packages/a%2F..%2F..%2Fsecret.tar.gz")
+                .to_request(),
+        )
+        .await;
+        assert_eq!(mid_traversal_resp.status(), StatusCode::FOUND);
+
+        assert!(rx.try_recv().is_err(), "no S3 download tasks enqueued");
+    }
+
+    #[serial(cwd_env)]
+    #[tokio::test]
+    async fn homebrew_bottles_serves_flat_and_legacy_bottles_from_s3_and_404s_misses() {
+        let (service, config, mut rx, server) = make_configured_service(None).await;
+        let hit_head = server
+            .mock_async(|when, then| {
+                when.method(httpmock::Method::HEAD).path(
+                    "/bucket/homebrew-bottles/bottles/gat-0.31.2.arm64_sequoia.bottle.tar.gz",
+                );
+                then.status(200);
+            })
+            .await;
+        let miss_head = server
+            .mock_async(|when, then| {
+                when.method(httpmock::Method::HEAD).path(
+                    "/bucket/homebrew-bottles/bottles/missing-1.0.arm64_sequoia.bottle.tar.gz",
+                );
+                then.status(403);
+            })
+            .await;
+
+        let expected = format!(
+            "{}/{}/homebrew-bottles/bottles/gat-0.31.2.arm64_sequoia.bottle.tar.gz",
+            config.s3.website_endpoint, config.s3.bucket
+        );
+
+        // Standard flat MirrorZ URL maps to S3 homebrew-bottles/bottles/<filename>.
+        for uri in [
+            "/homebrew-bottles/gat-0.31.2.arm64_sequoia.bottle.tar.gz",
+            "/homebrew-bottles/bottles/gat-0.31.2.arm64_sequoia.bottle.tar.gz",
+        ] {
+            let get_resp = call_service(&service, TestRequest::get().uri(uri).to_request()).await;
+            assert_eq!(get_resp.status(), StatusCode::FOUND, "GET {uri}");
+            assert_eq!(
+                get_resp
+                    .headers()
+                    .get("Location")
+                    .unwrap()
+                    .to_str()
+                    .unwrap(),
+                expected
+            );
+
+            let head_resp = call_service(
+                &service,
+                TestRequest::default()
+                    .method(Method::HEAD)
+                    .uri(uri)
+                    .to_request(),
+            )
+            .await;
+            assert_eq!(head_resp.status(), StatusCode::FOUND, "HEAD {uri}");
+            assert_eq!(
+                head_resp
+                    .headers()
+                    .get("Location")
+                    .unwrap()
+                    .to_str()
+                    .unwrap(),
+                expected
+            );
+        }
+        // Both flat and legacy paths share the same S3 probe cache key.
+        hit_head.assert_calls_async(1).await;
+
+        // Missing objects return 404 (not 302 to Bintray or S3 403).
+        for uri in [
+            "/homebrew-bottles/missing-1.0.arm64_sequoia.bottle.tar.gz",
+            "/homebrew-bottles/bottles/missing-1.0.arm64_sequoia.bottle.tar.gz",
+            "/homebrew-bottles/bottles",
+        ] {
+            let resp = call_service(&service, TestRequest::get().uri(uri).to_request()).await;
+            assert_eq!(resp.status(), StatusCode::NOT_FOUND, "GET {uri}");
+            assert!(!resp.headers().contains_key("Location"));
+        }
+        miss_head.assert_calls_async(1).await;
+        assert!(
+            rx.try_recv().is_err(),
+            "no background download tasks enqueued"
+        );
+    }
+
+    #[serial(cwd_env)]
+    #[tokio::test]
+    async fn gradle_distributions_routes_zip_to_s3_and_non_zip_to_upstream() {
+        let (service, config, mut rx, server) = make_configured_service(None).await;
+        let hit_head = server
+            .mock_async(|when, then| {
+                when.method(httpmock::Method::HEAD)
+                    .path("/bucket/gradle/distributions/gradle-8.1-bin.zip");
+                then.status(200);
+            })
+            .await;
+        let hit_get = server
+            .mock_async(|when, then| {
+                when.method(httpmock::Method::GET)
+                    .path("/bucket/gradle/distributions/gradle-8.1-bin.zip");
+                then.status(200).body("zip-bytes");
+            })
+            .await;
+
+        let expected_s3 = format!(
+            "{}/{}/gradle/distributions/gradle-8.1-bin.zip",
+            config.s3.website_endpoint, config.s3.bucket
+        );
+        let get_resp = call_service(
+            &service,
+            TestRequest::get()
+                .uri("/gradle/distributions/gradle-8.1-bin.zip")
+                .to_request(),
+        )
+        .await;
+        assert_eq!(get_resp.status(), StatusCode::MOVED_PERMANENTLY);
+        assert_eq!(
+            get_resp
+                .headers()
+                .get("Location")
+                .unwrap()
+                .to_str()
+                .unwrap(),
+            expected_s3
+        );
+        hit_get.assert_calls_async(1).await;
+
+        let head_resp = call_service(
+            &service,
+            TestRequest::default()
+                .method(Method::HEAD)
+                .uri("/gradle/distributions/gradle-8.1-bin.zip")
+                .to_request(),
+        )
+        .await;
+        assert_eq!(head_resp.status(), StatusCode::MOVED_PERMANENTLY);
+        assert_eq!(
+            head_resp
+                .headers()
+                .get("Location")
+                .unwrap()
+                .to_str()
+                .unwrap(),
+            expected_s3
+        );
+        // 1 HEAD for prefetch cache check (cached for second request) + 1 HEAD for resolve_no_content.
+        hit_head.assert_calls_async(2).await;
+
+        let sha_resp = call_service(
+            &service,
+            TestRequest::get()
+                .uri("/gradle/distributions/gradle-8.1-bin.zip.sha256")
+                .to_request(),
+        )
+        .await;
+        assert_eq!(sha_resp.status(), StatusCode::MOVED_PERMANENTLY);
+        assert_eq!(
+            sha_resp
+                .headers()
+                .get("Location")
+                .unwrap()
+                .to_str()
+                .unwrap(),
+            format!(
+                "{}/gradle-8.1-bin.zip.sha256",
+                config.endpoints.gradle_distribution
+            )
+        );
+        assert!(
+            rx.try_recv().is_err(),
+            "no background download tasks enqueued"
+        );
     }
 }

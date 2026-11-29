@@ -203,7 +203,12 @@ async fn main() {
                     .to(list),
             )
             .configure(configure_repo_routes)
-            .route("/{path:.*}", web::get().to(index))
+            .route(
+                "/{path:.*}",
+                web::route()
+                    .guard(guard::Any(guard::Get()).or(guard::Head()))
+                    .to(index),
+            )
             .default_service(web::route().to(not_found))
             .wrap_fn(queue_length)
             .wrap(TracingLogger::default())

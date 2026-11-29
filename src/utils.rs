@@ -1,5 +1,5 @@
 use actix_web::body::{BodyStream, SizedStream};
-use actix_web::http::header::ContentType;
+use actix_web::http::header::{self, ContentType};
 use actix_web::http::{StatusCode, Uri};
 use actix_web::{HttpResponse, Responder};
 use futures::stream::TryStreamExt;
@@ -110,30 +110,68 @@ impl IntelObject {
         f: impl Fn(String) -> String,
         config: &Config,
     ) -> Result<IntelResponse> {
+        self.rewrite_upstream_with_accept(intel_mission, below_size_kb, None, f, config)
+            .await
+    }
+
+    /// Respond with rewritten upstream response, optionally forwarding an `Accept` header.
+    ///
+    /// Supports both `Content-Length` and chunked responses up to `below_size_kb` KiB,
+    /// and returns `404 Not Found` directly when upstream responds with `404`.
+    pub async fn rewrite_upstream_with_accept(
+        self,
+        intel_mission: &IntelMission,
+        below_size_kb: u64,
+        accept: Option<&str>,
+        f: impl Fn(String) -> String,
+        config: &Config,
+    ) -> Result<IntelResponse> {
         let task = self.task();
         let upstream = task.upstream_url();
-        let resp = intel_mission.client.get(upstream).send().await?;
+        let mut req = intel_mission.client.get(upstream);
+        if let Some(accept) = accept {
+            req = req.header(header::ACCEPT.as_str(), accept);
+        }
+        let mut resp = req.send().await?;
 
-        if resp.status().is_success()
-            && let Some(content_length) = resp.content_length()
-            && content_length <= below_size_kb * 1024
-        {
+        if resp.status() == reqwest::StatusCode::NOT_FOUND {
+            return Ok(HttpResponse::NotFound().finish().into());
+        }
+
+        let max_bytes = below_size_kb.saturating_mul(1024);
+        if resp.status().is_success() && resp.content_length().is_none_or(|len| len <= max_bytes) {
             let content_type = resp
                 .headers()
                 .get("content-type")
                 .and_then(|v| v.to_str().ok())
                 .map(|s| s.to_owned());
-            let text = resp.text().await?;
-            let text = f(text);
 
-            return Ok(if let Some(content_type) = content_type {
-                HttpResponse::Ok()
-                    .content_type(content_type.as_str())
-                    .body(text)
-                    .into()
-            } else {
-                HttpResponse::Ok().body(text).into()
-            });
+            let initial_cap = resp
+                .content_length()
+                .map(|len| len as usize)
+                .unwrap_or(0)
+                .min(max_bytes as usize);
+            let mut body = Vec::with_capacity(initial_cap);
+            let mut exceeded = false;
+            while let Some(chunk) = resp.chunk().await? {
+                if (body.len() as u64).saturating_add(chunk.len() as u64) > max_bytes {
+                    exceeded = true;
+                    break;
+                }
+                body.extend_from_slice(&chunk);
+            }
+
+            if !exceeded && let Ok(text) = String::from_utf8(body) {
+                let text = f(text);
+                return Ok(if let Some(content_type) = content_type {
+                    HttpResponse::Ok()
+                        .content_type(content_type.as_str())
+                        .body(text)
+                        .into()
+                } else {
+                    HttpResponse::Ok().body(text).into()
+                });
+            }
         }
 
         Ok(self.redirect(config).into())
@@ -535,6 +573,89 @@ mod tests {
                 matches!(obj, IntelResponse::Redirect(_)),
                 "must be redirect"
             );
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn must_rewrite_upstream_with_accept_and_404() {
+        with_mock(|server, config, mission, _| async move {
+            let _mock_json = server
+                .mock_async(|when, then| {
+                    when.method(Method::GET)
+                        .path("/simple/requests/")
+                        .header("accept", "application/vnd.pypi.simple.v1+json");
+                    then.status(200)
+                        .header("content-type", "application/vnd.pypi.simple.v1+json")
+                        .body(r#"{"url":"https://files.pythonhosted.org/packages/a/b.whl"}"#);
+                })
+                .await;
+            let _mock_404 = server
+                .mock_async(|when, then| {
+                    when.method(Method::GET).path("/simple/missing/");
+                    then.status(404);
+                })
+                .await;
+
+            let task = Task {
+                storage: "pypi",
+                origin: server.url("/simple"),
+                path: "requests/".to_string(),
+                retry_limit: 0,
+            };
+            let obj = task
+                .resolve_upstream()
+                .rewrite_upstream_with_accept(
+                    &mission,
+                    16,
+                    Some("application/vnd.pypi.simple.v1+json"),
+                    |s| {
+                        s.replace(
+                            "https://files.pythonhosted.org/packages",
+                            "https://mirror.example/pypi-packages",
+                        )
+                    },
+                    &config,
+                )
+                .await
+                .unwrap();
+            match obj {
+                IntelResponse::Redirect(_) => panic!("must be response"),
+                IntelResponse::Response(resp) => {
+                    assert_eq!(resp.status(), super::StatusCode::OK);
+                    assert_eq!(
+                        resp.headers()
+                            .get("content-type")
+                            .unwrap()
+                            .to_str()
+                            .unwrap(),
+                        "application/vnd.pypi.simple.v1+json"
+                    );
+                    let body = to_bytes(resp.into_body()).await.unwrap();
+                    assert_eq!(
+                        std::str::from_utf8(&body).unwrap(),
+                        r#"{"url":"https://mirror.example/pypi-packages/a/b.whl"}"#
+                    );
+                }
+            }
+
+            let missing_task = Task {
+                storage: "pypi",
+                origin: server.url("/simple"),
+                path: "missing/".to_string(),
+                retry_limit: 0,
+            };
+            let missing_obj = missing_task
+                .resolve_upstream()
+                .rewrite_upstream_with_accept(&mission, 16, None, |s| s, &config)
+                .await
+                .unwrap();
+            match missing_obj {
+                IntelResponse::Redirect(_) => panic!("404 must not redirect"),
+                IntelResponse::Response(resp) => {
+                    assert_eq!(resp.status(), super::StatusCode::NOT_FOUND);
+                }
+            }
         })
         .await;
     }
