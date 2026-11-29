@@ -283,6 +283,11 @@ pub struct Endpoints {
     pub flathub: String,
     pub crates_io: String,
     pub dart_pub: String,
+    /// Optional local filesystem root for synced `dart-pub` packages (e.g. `/srv/mirror/dart-pub`).
+    /// When set, `dart-pub` serves synced archives from local disk and redirects misses temporarily
+    /// (`302`) to upstream `endpoints.dart_pub` without touching S3.
+    #[serde(default)]
+    pub dart_pub_local_path: Option<PathBuf>,
     pub guix: String,
     pub guix_bordeaux: String,
     pub pytorch_wheels: String,
@@ -298,7 +303,7 @@ pub struct Endpoints {
     pub gradle_distribution: String,
     /// Upstream override rules.
     pub overrides: Vec<EndpointOverride>,
-    /// Paths starts with any of these prefixes will be unconditionally redirected to S3 storage.
+    /// Paths starting with any of these prefixes are served directly from S3 storage (returning 404 when absent).
     pub s3_only: Vec<String>,
 }
 
@@ -541,6 +546,7 @@ mod tests {
                     flathub: "https://dl.flathub.org/repo".into(),
                     crates_io: "https://static.crates.io".into(),
                     dart_pub: "https://mirrors.tuna.tsinghua.edu.cn/dart-pub".into(),
+                    dart_pub_local_path: None,
                     guix: "https://ci.guix.gnu.org".into(),
                     guix_bordeaux: "https://bordeaux.guix.gnu.org".into(),
                     pytorch_wheels: "https://download.pytorch.org/whl".into(),
