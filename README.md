@@ -31,6 +31,32 @@ See `Rocket.toml`.
 
 Please refer to `Rocket.toml` for more information.
 
+### Omniflake
+
+To serve `/omniflake/flake.tar.gz`, set `omniflake_local_path` in
+`[default.endpoints]` to a trusted directory populated by an external sync job.
+Publish `releases/omniflake-<id>.tar.gz` before writing its **basename** to
+`latest.txt`. Use a new name for each release and retain old files: Nix can
+lock the `/omniflake/releases/...` URL advertised by `Link: rel="immutable"`.
+Set `base_url` to the public mirror origin. Release URLs are cacheable for a year.
+
+`/omniflake/tarballs/<owner>/<repo>/<rev>.tar.gz` uses the normal S3 cache
+and the `omniflake` endpoint (default `https://codeload.github.com`) for
+GitHub `legacy.tar.gz` archives. Only 40-character lowercase hex revisions
+and explicitly allowed repositories are accepted. To enable this independently
+of local releases, configure `[default.omniflake]` as shown in `Rocket.toml`:
+
+- `allow` and `allow_file` are additive. Entries are case-insensitive
+  `owner/repo` names, one per line in the file; `#` starts a comment.
+  The upstream path and cache key use lowercase owner and repository names.
+  Existing mixed-case keys are not migrated; the cache refills on demand.
+  By default no repository is allowed. An unavailable file grants no access.
+- A nonblank `MIRROR_INTEL_OMNIFLAKE_ALLOW_FILE` overrides `allow_file`.
+  Change the file's modification time or size when updating it.
+- `/omniflake/ALL.txt` publishes the local `ALL.txt`, falling back to the
+  **entire allow file, including comments**. Use only public data. A local
+  `ALL.txt` does not grant access unless also configured as `allow_file`.
+
 ## S3 upload health
 
 ```mermaid
