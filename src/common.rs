@@ -296,6 +296,12 @@ pub struct Endpoints {
     pub sjtug_internal: String,
     pub flutter_infra: String,
     pub flutter_infra_release: String,
+    /// Upstream endpoint for `download.flutter.io` Android Maven artifacts.
+    #[serde(default = "default_download_flutter_io_endpoint")]
+    pub download_flutter_io: String,
+    /// Upstream endpoint for `dart-archive` Dart SDK releases.
+    #[serde(default = "default_dart_archive_endpoint")]
+    pub dart_archive: String,
     pub github_release: String,
     pub nix_channels_store: String,
     pub pypi_simple: String,
@@ -315,6 +321,14 @@ pub struct Endpoints {
 
 fn default_omniflake_endpoint() -> String {
     "https://codeload.github.com".to_string()
+}
+
+fn default_download_flutter_io_endpoint() -> String {
+    "https://storage.flutter-io.cn/download.flutter.io".to_string()
+}
+
+fn default_dart_archive_endpoint() -> String {
+    "https://storage.flutter-io.cn/dart-archive".to_string()
 }
 
 fn default_s3_region() -> String {
@@ -586,6 +600,8 @@ mod tests {
                     flutter_infra: "https://storage.flutter-io.cn/flutter_infra".into(),
                     flutter_infra_release: "https://storage.flutter-io.cn/flutter_infra_release"
                         .into(),
+                    download_flutter_io: "https://storage.flutter-io.cn/download.flutter.io".into(),
+                    dart_archive: "https://storage.flutter-io.cn/dart-archive".into(),
                     github_release: "https://github.com".into(),
                     nix_channels_store: "https://mirrors.tuna.tsinghua.edu.cn/nix-channels/store"
                         .into(),
