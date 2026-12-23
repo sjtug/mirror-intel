@@ -57,6 +57,40 @@ of local releases, configure `[default.omniflake]` as shown in `Rocket.toml`:
   **entire allow file, including comments**. Use only public data. A local
   `ALL.txt` does not grant access unless also configured as `allow_file`.
 
+### Flutter
+
+Point the Flutter SDK at the mirror (no trailing slash):
+
+```sh
+export FLUTTER_STORAGE_BASE_URL=https://mirrors.example.org/flutter
+```
+
+`/flutter/` links to the SDK, Android Maven and Dart archive routes. Forward
+this prefix to mirror-intel in addition to any legacy routes. The new origins
+in `[default.endpoints]` are optional; `Rocket.toml` shows their defaults.
+
+- `/flutter/flutter_infra/` and `/flutter/flutter_infra_release/` reuse the
+  existing `/flutter_infra/` and `/flutter_infra_release/` origins and cache
+  policy. SDK directories ending in `/` show the cached S3 listing. The
+  `?mirror_intel_list` query also understands the new prefixes.
+- Distinct SDK origin URLs keep their separate S3 prefixes. When both URLs
+  are identical, all SDK routes use `flutter_infra/`. If you previously used
+  `flutter_infra_release/` with identical origins, copy any needed objects
+  into `flutter_infra/` or let the cache refill. Nothing is moved automatically.
+- `/flutter/download.flutter.io/` and `/download.flutter.io/` use
+  `download_flutter_io`. Only Flutter Maven artifacts under `io/flutter/`
+  are candidates for caching. Metadata, snapshots, experimental packages and
+  other Maven groups redirect to the origin.
+- `/flutter/dart-archive/` uses `dart_archive`. Numbered stable, beta and dev
+  releases can be cached; moving aliases such as `latest` redirect upstream.
+
+For Maven and Dart, subdirectory URLs ending in `/` redirect upstream with the
+slash intact. Use `?mirror_intel_list` to browse cached objects instead.
+
+The new cache prefixes are `download.flutter.io/` and `dart-archive/`.
+Existing endpoint overrides apply to upstream probes and downloads, not to
+client redirects. These routes do not change `/dart-pub/`.
+
 ## S3 upload health
 
 ```mermaid

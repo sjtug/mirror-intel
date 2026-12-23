@@ -11,6 +11,7 @@ use regex::Regex;
 use tokio::io::{AsyncReadExt, AsyncSeekExt};
 
 use crate::error::Result;
+use crate::flutter;
 use crate::intel_path::IntelPath;
 use crate::omniflake;
 use crate::pypi_index;
@@ -504,22 +505,6 @@ pub fn configure_repo_routes(config: &mut web::ServiceConfig) {
             ),
         )
         .route(
-            "/flutter_infra/{path:.+}",
-            simple_intel(
-                |c| &c.flutter_infra,
-                "flutter_infra",
-                classify_with(flutter_allow),
-            ),
-        )
-        .route(
-            "/flutter_infra_release/{path:.+}",
-            simple_intel(
-                |c| &c.flutter_infra_release,
-                "flutter_infra_release",
-                classify_with(flutter_allow),
-            ),
-        )
-        .route(
             "/github-release/{path:.+}",
             simple_intel(
                 |c| &c.github_release,
@@ -566,6 +551,7 @@ pub fn configure_repo_routes(config: &mut web::ServiceConfig) {
             "/nix-channels/store/{path:.+}",
             nix_intel(|c| &c.nix_channels_store, "nix-channels/store"),
         );
+    flutter::configure_routes(config);
     omniflake::configure_routes(config);
 }
 

@@ -39,8 +39,12 @@ guix_bordeaux = "https://bordeaux.guix.gnu.org"
 pytorch_wheels = "https://download.pytorch.org/whl"
 astral_wheels = "https://wheels.astral.sh"
 sjtug_internal = "https://github.com/sjtug"
+# Identical SDK URLs share the flutter_infra/ cache. Distinct URLs stay separate.
 flutter_infra = "https://storage.flutter-io.cn/flutter_infra"
 flutter_infra_release = "https://storage.flutter-io.cn/flutter_infra_release"
+# Optional Flutter Maven and Dart SDK origins (defaults shown).
+# download_flutter_io = "https://storage.flutter-io.cn/download.flutter.io"
+# dart_archive = "https://storage.flutter-io.cn/dart-archive"
 github_release = "https://github.com"
 nix_channels_store = "https://mirrors.tuna.tsinghua.edu.cn/nix-channels/store"
 overrides = [

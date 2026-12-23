@@ -29,6 +29,7 @@ mod browse;
 mod cache_metrics;
 mod common;
 mod error;
+mod flutter;
 mod intel_path;
 mod omniflake;
 mod pypi_index;
