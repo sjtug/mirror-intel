@@ -12,6 +12,7 @@ use tokio::io::{AsyncReadExt, AsyncSeekExt};
 
 use crate::error::Result;
 use crate::intel_path::IntelPath;
+use crate::omniflake;
 use crate::pypi_index;
 use crate::{
     Error,
@@ -37,16 +38,16 @@ pub enum RouteAction {
     Redirect,
 }
 
-struct SimpleRequest {
-    route: &'static str,
-    origin: String,
-    path: String,
-    action: RouteAction,
-    method: Method,
-    uri: Uri,
+pub(crate) struct SimpleRequest {
+    pub route: &'static str,
+    pub origin: String,
+    pub path: String,
+    pub action: RouteAction,
+    pub method: Method,
+    pub uri: Uri,
 }
 
-async fn simple_intel_response(
+pub(crate) async fn simple_intel_response(
     request: SimpleRequest,
     intel_mission: web::Data<IntelMission>,
     config: web::Data<Config>,
@@ -565,6 +566,7 @@ pub fn configure_repo_routes(config: &mut web::ServiceConfig) {
             "/nix-channels/store/{path:.+}",
             nix_intel(|c| &c.nix_channels_store, "nix-channels/store"),
         );
+    omniflake::configure_routes(config);
 }
 
 const LOCAL_FILE_STREAM_CHUNK_SIZE: usize = 64 * 1024;
@@ -672,7 +674,7 @@ fn parse_single_byte_range(
     Some(Ok((start, end)))
 }
 
-async fn serve_local_file(path: &Path, req: &HttpRequest) -> Option<HttpResponse> {
+pub(crate) async fn serve_local_file(path: &Path, req: &HttpRequest) -> Option<HttpResponse> {
     let mut file = tokio::fs::File::open(path).await.ok()?;
     let metadata = file.metadata().await.ok()?;
     if !metadata.is_file() {

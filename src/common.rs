@@ -301,10 +301,20 @@ pub struct Endpoints {
     pub pypi_simple: String,
     pub opam_cache: String,
     pub gradle_distribution: String,
+    /// Upstream codeload endpoint for `omniflake` GitHub tarballs (defaults to `https://codeload.github.com`).
+    #[serde(default = "default_omniflake_endpoint")]
+    pub omniflake: String,
+    /// Optional local filesystem root for synced `omniflake` artifacts (e.g. `/srv/mirror/omniflake`).
+    #[serde(default)]
+    pub omniflake_local_path: Option<PathBuf>,
     /// Upstream override rules.
     pub overrides: Vec<EndpointOverride>,
     /// Paths starting with any of these prefixes are served directly from S3 storage (returning 404 when absent).
     pub s3_only: Vec<String>,
+}
+
+fn default_omniflake_endpoint() -> String {
+    "https://codeload.github.com".to_string()
 }
 
 fn default_s3_region() -> String {
@@ -361,6 +371,17 @@ pub struct GithubReleaseConfig {
     pub allow: Vec<String>,
 }
 
+/// Configuration for `omniflake` GitHub tarball allowlisting.
+#[derive(Default, Clone, Deserialize, Debug, Eq, PartialEq)]
+pub struct OmniflakeConfig {
+    /// Inline allowed `owner/repo` entries (case-insensitive).
+    #[serde(default)]
+    pub allow: Vec<String>,
+    /// Optional path to a newline-separated `owner/repo` whitelist file (e.g. `ALL.txt`).
+    #[serde(default)]
+    pub allow_file: Option<PathBuf>,
+}
+
 /// Global application config.
 #[derive(Default, Clone, Deserialize, Debug, Eq, PartialEq)]
 pub struct Config {
@@ -405,6 +426,9 @@ pub struct Config {
     pub download_timeout: u64,
     /// Github release related configs.
     pub github_release: GithubReleaseConfig,
+    /// Omniflake tarball allowlist config.
+    #[serde(default)]
+    pub omniflake: OmniflakeConfig,
     /// Path of temporary buffer directory.
     pub buffer_path: PathBuf,
     /// Delay between temporary cache directory size scans.
@@ -504,11 +528,17 @@ pub fn rocket_toml_path() -> String {
 }
 
 pub fn collect_config() -> Config {
-    let figment = Figment::new()
+    let mut figment = Figment::new()
         .merge(Serialized::default("address", "127.0.0.1"))
         .merge(Serialized::default("port", 8000))
         .merge(Toml::file(rocket_toml_path()).nested()) // For backward compatibility
         .merge(Toml::file("mirror-intel.toml").nested());
+    if let Ok(path) = std::env::var("MIRROR_INTEL_OMNIFLAKE_ALLOW_FILE") {
+        let trimmed = path.trim();
+        if !trimmed.is_empty() {
+            figment = figment.merge(Serialized::default("omniflake.allow_file", trimmed));
+        }
+    }
     figment.extract().expect("config")
 }
 
@@ -519,7 +549,7 @@ mod tests {
 
     use crate::Config;
     use crate::common::{
-        EndpointOverride, Endpoints, GithubReleaseConfig, S3Config, collect_config,
+        EndpointOverride, Endpoints, GithubReleaseConfig, OmniflakeConfig, S3Config, collect_config,
     };
 
     #[allow(clippy::result_large_err)]
@@ -562,6 +592,8 @@ mod tests {
                     pypi_simple: "https://mirrors.tuna.tsinghua.edu.cn/pypi/web/simple".into(),
                     opam_cache: "https://opam.ocaml.org/cache".into(),
                     gradle_distribution: "https://services.gradle.org/distributions".into(),
+                    omniflake: "https://codeload.github.com".into(),
+                    omniflake_local_path: None,
                     overrides: vec![
                         EndpointOverride {
                             name: "flutter".into(),
@@ -598,12 +630,31 @@ mod tests {
                 github_release: GithubReleaseConfig {
                     allow: vec!["sjtug/lug/".into(), "FreeCAD/FreeCAD/".into()],
                 },
+                omniflake: OmniflakeConfig::default(),
                 buffer_path: "/mnt/cache/".into(),
                 cache_size_scan_interval_secs: 3600,
                 workers: None,
                 head_prefetch_cache_ttl_secs: None,
             };
             assert_eq!(config, expected);
+
+            jail.create_file(
+                "mirror-intel.toml",
+                r#"
+                [default.omniflake]
+                allow = ["nix-systems/default"]
+                allow_file = "from-file.txt"
+            "#,
+            )?;
+            jail.set_env("MIRROR_INTEL_OMNIFLAKE_ALLOW_FILE", "  ");
+            assert_eq!(
+                collect_config().omniflake.allow_file,
+                Some("from-file.txt".into())
+            );
+            jail.set_env("MIRROR_INTEL_OMNIFLAKE_ALLOW_FILE", "  override.txt ");
+            let cfg = collect_config().omniflake;
+            assert_eq!(cfg.allow_file, Some("override.txt".into()));
+            assert_eq!(cfg.allow, ["nix-systems/default"]);
             Ok(())
         });
     }

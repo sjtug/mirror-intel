@@ -17,7 +17,14 @@ cache_size_scan_interval_secs = 3600
 [default.github_release]
 allow = ["sjtug/lug/", "FreeCAD/FreeCAD/"]
 
+# Optional: grant access to GitHub tarballs by exact repository name.
+# [default.omniflake]
+# allow = ["nix-systems/default"]
+# allow_file = "/srv/mirror/omniflake/ALL.txt"  # Public, including comments!
+
 [default.endpoints]
+# omniflake = "https://codeload.github.com"
+# omniflake_local_path = "/srv/mirror/omniflake"
 rust_static = "https://mirrors.tuna.tsinghua.edu.cn/rustup"
 homebrew_bottles = "https://homebrew.bintray.com"
 linuxbrew_bottles = "https://linuxbrew.bintray.com"
